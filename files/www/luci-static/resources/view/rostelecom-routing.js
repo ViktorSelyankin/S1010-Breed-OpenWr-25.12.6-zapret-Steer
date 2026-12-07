@@ -28,7 +28,7 @@ const applyStrategy = endpoint('strategy_apply', ['name']);
 const routes = { vpn: 'Через VPN', zapret: 'Через Zapret', direct: 'Напрямую' };
 
 function button(text, fn, primary) {
-	return E('button', {type:'button', class: primary ? 'rs-button rs-primary' : 'rs-button',
+	return E('button', {type:'button', class: primary ? 'rs-button cbi-button cbi-button-action important' : 'rs-button cbi-button',
 		click: ui.createHandlerFn(null, () => Promise.resolve().then(fn)
 			.catch(error => ui.addNotification(null, E('p', {}, error.message), 'danger')))}, text);
 }
@@ -297,7 +297,7 @@ return view.extend({
 				});
 			}
 			active.append(
-				E('header', {}, [E('h2', {}, 'Расширенные настройки маршрутизации'),
+				E('div', {class:'rs-heading'}, [E('h2', {}, 'Расширенные настройки маршрутизации'),
 					E('a', {href:L.url('admin/services/rostelecom')}, 'К трём карточкам')]),
 				E('section', {class:'rs-card'}, [E('h3', {}, 'VPN и DNS'),
 					tunnel.node, warp6.node, vpnDNS.node, button('Проверить DNS VPN', () => dnsCheck(vpnDNS.input.value,tunnel.input.checked)),
@@ -338,7 +338,7 @@ return view.extend({
 					E('div', {class:'rs-row'}, [button('Вручную', () => editManual(key)), button('Из каталога', () => openCatalog(key))])
 				]);
 			});
-			active.append(E('header', {}, [E('h2', {}, 'Умная маршрутизация'),
+			active.append(E('div', {class:'rs-heading'}, [E('h2', {}, 'Умная маршрутизация'),
 					E('a', {href:L.url('admin/system/rostelecom')}, 'Расширенные настройки')]),
 				E('form', {class:'rs-add', submit:async ev => {
 					ev.preventDefault();
@@ -353,7 +353,7 @@ return view.extend({
 					try { await change(patch); domain.value = ''; say(note, name + ' · ' + routes[route.value], 'is-ok'); }
 					catch (error) { say(note, error.message, 'is-warn'); }
 				}}, [E('strong', {}, 'Добавить сайт'), domain, route,
-					E('button', {class:'rs-button rs-primary',type:'submit'}, 'Добавить')]),
+					E('button', {class:'rs-button cbi-button cbi-button-action important',type:'submit'}, 'Добавить')]),
 				note, E('div', {class:'rs-grid'}, cards),
 				E('section', {class:'rs-card'}, [E('h3', {}, 'Подбор стратегии Zapret'), strategyResult]));
 			updateCounters();
