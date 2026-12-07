@@ -1,10 +1,10 @@
 #!/bin/sh
 [ -n "$IPKG_INSTROOT" ] && exit 0
-uci -q get firewall.rostelecom_warp >/dev/null && exit 0
+uci -q delete firewall.rostelecom_warp.device
 uci -q batch <<'UCI'
 set firewall.rostelecom_warp=zone
 set firewall.rostelecom_warp.name=rswarp
-add_list firewall.rostelecom_warp.device=vpn.1
+add_list firewall.rostelecom_warp.device=iff6245726
 set firewall.rostelecom_warp.input=REJECT
 set firewall.rostelecom_warp.output=ACCEPT
 set firewall.rostelecom_warp.forward=REJECT

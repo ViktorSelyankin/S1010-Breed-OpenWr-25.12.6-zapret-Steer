@@ -1,6 +1,8 @@
 import * as fs from 'fs';
 
 const home = '/etc/rostelecom';
+// Steer 2.4.6 derives this kernel name from the logical WARP member "vpn.1".
+const warp_device = 'iff6245726';
 const active = '/etc/steer/spec.json';
 const old_yaml = '/etc/steer/spec.yaml';
 const listbase = '/etc/steer/lists/';
@@ -360,7 +362,7 @@ function save(s, verify, refresh) {
 			spec.outputs.vpn = { kind: 'warp', transport: 'masque', count: 1, pick: 'order',
 				optimization: false, ipv6: s.warp_ipv6 === false ? 'off' : 'nat', on_fail: 'drop' };
 			// Named DNS endpoint bound to the single TUN instead of the generated group member.
-			spec.outputs.vpn_dns = { kind: 'interface', device: 'vpn.1', on_fail: 'drop' };
+			spec.outputs.vpn_dns = { kind: 'interface', device: warp_device, on_fail: 'drop' };
 		}
 		else if (!has_sub)
 			spec.outputs.vpn = { kind: 'block' };
@@ -390,8 +392,11 @@ function save(s, verify, refresh) {
 		let plugin = connection == 'warp' ? 'warpbox' : 'vless';
 		if (spec.outputs.vpn.kind != 'block')
 			check(cmd('/usr/sbin/steer plugin install ' + plugin), 'Плагин подключения недоступен.');
-		check(cmd('/usr/sbin/steer apply --dry-run --spec ' + quote(staging + '/spec.json')),
+		let plan = check(cmd('/usr/sbin/steer apply --dry-run --spec ' + quote(staging + '/spec.json')),
 		    'Движок отклонил правила.');
+		if (connection == 'warp' &&
+		    index(plan, 'oifname != "' + warp_device + '" counter drop comment "steer-guard:vpn.1"') < 0)
+			die('Steer не подтвердил привязку к рабочему устройству WARP. Настройки не изменены.');
 		if (previous && !fs.access(home + '/before-panel.json'))
 			save_file(home + '/before-panel.json', previous);
 		if (yaml && !fs.access(home + '/before-panel.yaml'))
