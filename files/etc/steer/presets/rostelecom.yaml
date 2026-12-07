@@ -1,0 +1,22 @@
+version: 2
+lan: { devices: [br-lan] }
+
+lists:
+  vpn: { domains_file: /etc/steer/lists/vpn.dom }
+  telegram: { prefixes_file: /etc/steer/lists/telegram-ip.lst }
+  zapret: { domains_file: /etc/steer/lists/zapret.dom }
+
+outputs:
+  direct: { kind: direct }
+  vpn: { kind: tunnel, protocol: vless, subscription: /etc/steer/sub.txt, active: 1, pick: order, on_fail: drop }
+
+dns:
+  cache: 128
+  upstreams:
+    vpn_doh: { url: https://dns.quad9.net/dns-query, ips: [9.9.9.9, 149.112.112.112], out: vpn }
+    zapret_doh: { url: https://cloudflare-dns.com/dns-query, ips: [1.1.1.1, 1.0.0.1] }
+
+rules:
+  - { name: vpn_domains, to: [vpn], out: vpn, dns: vpn_doh }
+  - { name: telegram_addresses, to: [telegram], out: vpn }
+  - { name: zapret_dns, to: [zapret], out: direct, resolve: realip, dns: zapret_doh }

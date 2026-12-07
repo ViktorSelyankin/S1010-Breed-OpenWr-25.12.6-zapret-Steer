@@ -1,0 +1,161 @@
+diff --git a/target/linux/ramips/dts/mt7620a_rostelecom_s1010-breed-web.dts b/target/linux/ramips/dts/mt7620a_rostelecom_s1010-breed-web.dts
+new file mode 100644
+index 0000000..9cb8d97
+--- /dev/null
++++ b/target/linux/ramips/dts/mt7620a_rostelecom_s1010-breed-web.dts
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++
++#include "mt7620a_sercomm_cpj.dtsi"
++
++/ {
++	compatible = "rostelecom,s1010-breed-web", "ralink,mt7620a-soc";
++	model = "Rostelecom S1010 (Breed)";
++
++	/delete-node/ virtual_flash;
++};
++
++&spi0 {
++	flash@0 {
++		partitions {
++			partition@30000 {
++				read-only;
++			};
++
++			partition@50000 {
++				nvmem-layout {
++					breed_macaddr: macaddr@28 {
++						compatible = "mac-base";
++						reg = <0x28 0x6>;
++						#nvmem-cell-cells = <1>;
++					};
++				};
++			};
++
++			/delete-node/ partition@70000;
++			/delete-node/ partition@800000;
++
++			partition@a0000 {
++				compatible = "denx,uimage";
++				label = "firmware";
++				reg = <0xa0000 0xef0000>;
++			};
++		};
++	};
++};
++
++&ethernet {
++	nvmem-cells = <&breed_macaddr 0>;
++};
++
++&wmac {
++	nvmem-cells = <&eeprom_factory_0>, <&breed_macaddr 2>;
++};
++
++&pcie0 {
++	wifi@0,0 {
++		nvmem-cells = <&eeprom_factory_8000>, <&breed_macaddr 6>;
++	};
++};
+diff --git a/target/linux/ramips/image/mt7620.mk b/target/linux/ramips/image/mt7620.mk
+index d5c5ef4..be3de44 100644
+--- a/target/linux/ramips/image/mt7620.mk
++++ b/target/linux/ramips/image/mt7620.mk
+@@ -1159,6 +1159,17 @@ endif
+ endef
+ TARGET_DEVICES += rostelecom_s1010
+ 
++define Device/rostelecom_s1010-breed-web
++  SOC := mt7620a
++  DEVICE_VENDOR := Rostelecom
++  DEVICE_MODEL := S1010 (Breed)
++  IMAGE_SIZE := 15296k
++  DEVICE_PACKAGES := kmod-mt76x2
++  IMAGE/sysupgrade.bin := append-kernel | pad-to $$$$(BLOCKSIZE) | append-rootfs | \
++	pad-rootfs | append-metadata | check-size
++endef
++TARGET_DEVICES += rostelecom_s1010-breed-web
++
+ define Device/sanlinking_d240
+   SOC := mt7620a
+   IMAGE_SIZE := 16064k
+diff --git a/target/linux/ramips/mt7620/base-files/etc/board.d/01_leds b/target/linux/ramips/mt7620/base-files/etc/board.d/01_leds
+index af76320..febb81e 100644
+--- a/target/linux/ramips/mt7620/base-files/etc/board.d/01_leds
++++ b/target/linux/ramips/mt7620/base-files/etc/board.d/01_leds
+@@ -214,6 +214,7 @@ ravpower,rp-wd03)
+ 	ucidef_set_led_netdev "internet" "internet" "green:wifi" "eth0"
+ 	;;
+ rostelecom,rt-fl-1|\
++rostelecom,s1010-breed-web|\
+ rostelecom,s1010)
+ 	ucidef_set_led_switch "lan-1" "lan-1" "green:lan-1" "switch0" "0x02"
+ 	ucidef_set_led_switch "lan-2" "lan-2" "green:lan-2" "switch0" "0x04"
+diff --git a/target/linux/ramips/mt7620/base-files/etc/board.d/02_network b/target/linux/ramips/mt7620/base-files/etc/board.d/02_network
+index 208cb64..32a893e 100644
+--- a/target/linux/ramips/mt7620/base-files/etc/board.d/02_network
++++ b/target/linux/ramips/mt7620/base-files/etc/board.d/02_network
+@@ -124,6 +124,7 @@ ramips_setup_interfaces()
+ 	phicomm,k2-v22.4|\
+ 	phicomm,k2-v22.5|\
+ 	rostelecom,rt-fl-1|\
++	rostelecom,s1010-breed-web|\
+ 	rostelecom,s1010|\
+ 	trendnet,tew-810dr|\
+ 	zbtlink,zbt-we2026)
+@@ -416,6 +417,10 @@ ramips_setup_macs()
+ 	linksys,e1700)
+ 		wan_mac=$(mtd_get_mac_ascii config WAN_MAC_ADDR)
+ 		;;
++	rostelecom,s1010-breed-web)
++		label_mac=$(mtd_get_mac_binary Factory 0x28)
++		wan_mac=$(macaddr_add "$label_mac" 10)
++		;;
+ 	rostelecom,rt-fl-1|\
+ 	rostelecom,s1010)
+ 		label_mac=$(mtd_get_mac_binary "SC Nvram(permanent data)" 0x0)
+@@ -464,6 +469,9 @@
+ board_config_update
+ board=$(board_name)
+ ramips_setup_interfaces $board
++[ "$board" != rostelecom,s1010-breed-web ] || \
++	ucidef_set_interface lan ipaddr 192.168.2.1
++
+ ramips_setup_macs $board
+ board_config_flush
+ 
+diff --git a/target/linux/ramips/mt7620/base-files/lib/upgrade/platform.sh b/target/linux/ramips/mt7620/base-files/lib/upgrade/platform.sh
+index 6dd7fc7..8cfbfb6 100755
+--- a/target/linux/ramips/mt7620/base-files/lib/upgrade/platform.sh
++++ b/target/linux/ramips/mt7620/base-files/lib/upgrade/platform.sh
+@@ -8,7 +8,19 @@ REQUIRE_IMAGE_METADATA=1
+ RAMFS_COPY_BIN='fw_printenv fw_setenv'
+ RAMFS_COPY_DATA='/etc/fw_env.config /var/lock/fw_printenv.lock'
+ 
++s1010_breed_check_image() {
++	local size
++	size="$(wc -c < "$1")" || return 1
++	[ "$size" -le $((0xef0000)) ] &&
++		grep -Eq '^mtd[0-9]+: 00ef0000 [0-9a-f]+ "firmware"$' /proc/mtd &&
++		[ "$(get_magic_long "$1")" = 27051956 ] || {
++		echo "Expected an S1010 Breed uImage and a 0xef0000-byte firmware partition."
++		return 1
++	}
++}
++
+ platform_check_image() {
++	[ "$(board_name)" != rostelecom,s1010-breed-web ] || s1010_breed_check_image "$1" || return 1
+ 	return 0
+ }
+ 
+@@ -30,6 +42,10 @@ platform_do_upgrade() {
+ 		}
+ 		default_do_upgrade "$1"
+ 		;;
++	rostelecom,s1010-breed-web)
++		s1010_breed_check_image "$1" || return 1
++		default_do_upgrade "$1"
++		;;
+ 	rostelecom,rt-fl-1|\
+ 	rostelecom,s1010)
+ 		idx="$(find_mtd_index ftd_and_bootflag)"

@@ -1,0 +1,20 @@
+name: Firmware
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  s1010-breed:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y build-essential gawk libncurses-dev unzip zstd rsync
+      - run: ./build.sh s1010-breed
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: s1010-breed-openwrt-25.12.6
+          path: dist/s1010-breed/
+          if-no-files-found: error

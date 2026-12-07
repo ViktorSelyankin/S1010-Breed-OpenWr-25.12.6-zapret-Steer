@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+preset=/etc/steer/presets/rostelecom.yaml
+active=/etc/steer/spec.yaml
+
+case "${1:-}" in
+    enable)
+        [ -s /etc/steer/sub.txt ] || { echo 'Import a VLESS subscription as Main in Splify2 first.' >&2; exit 1; }
+        if [ -e /etc/steer/spec.json ] || { [ -e "$active" ] && ! cmp -s "$preset" "$active"; }; then
+            echo 'Steer already has a custom configuration.' >&2
+            exit 1
+        fi
+        steer plugin install vless
+        steer apply --dry-run --spec "$preset"
+        cp "$preset" "$active.new"
+        mv -f "$active.new" "$active"
+        /etc/init.d/steer start
+        /etc/init.d/steer enable
+        ;;
+    *)
+        echo 'Usage: rostelecom-routing enable' >&2
+        exit 2
+        ;;
+esac
