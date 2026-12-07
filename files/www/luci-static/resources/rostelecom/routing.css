@@ -1,0 +1,44 @@
+.rs-shell {
+	--rs-bg: #171a20;
+	--rs-panel: #20252e;
+	--rs-line: #46505e;
+	--rs-accent: #78d6f5;
+	background: var(--rs-bg);
+	color: #f0f3f8;
+	border-radius: 12px;
+	padding: clamp(16px, 3vw, 32px);
+	max-width: 76rem;
+}
+.rs-shell h2, .rs-shell h3 { color: inherit; margin: 0 0 .65rem; }
+.rs-shell header, .rs-row, .rs-add { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; }
+.rs-shell header { justify-content: space-between; margin-bottom: 1rem; }
+.rs-shell a { color: var(--rs-accent); }
+.rs-add, .rs-card { background: var(--rs-panel); border: 1px solid var(--rs-line); border-radius: 10px; padding: 1rem; margin-bottom: 1rem; }
+.rs-add input { flex: 1 1 14rem; }
+.rs-grid, .rs-catalog-grid { display: grid; gap: .8rem; grid-template-columns: repeat(auto-fit,minmax(14rem,1fr)); }
+.rs-catalog-grid { margin: .75rem 0; }
+.rs-grid > * { min-width: 0; }
+.rs-row { margin-top: .5rem; }
+.rs-status { display: block; min-height: 1.4em; color: #b7c3d3; }
+.rs-status.is-ok { color: #6ae797; }
+.rs-status.is-warn { color: #ffce82; }
+.rs-count { color: #b7c3d3; margin-top: .4rem; }
+.rs-button { border: 1px solid #6b798b; background: transparent; color: inherit; border-radius: 7px; padding: .5rem .85rem; min-height: 2.45rem; cursor: pointer; }
+.rs-button:hover { border-color: #78d6f5; }
+.rs-button.rs-primary { background: #78d6f5; border-color: #78d6f5; color: #102631; font-weight: 650; }
+.rs-shell input:not([type=checkbox]), .rs-shell select, .rs-shell textarea { background: #191e25; color: #f0f3f8; border: 1px solid #687386; border-radius: 7px; }
+.rs-field { display: block; margin: .75rem 0; }
+.rs-field[hidden] { display: none; }
+.rs-field > span { display:block; margin-bottom: .3rem; }
+.rs-field textarea, .rs-field input { width: 100%; }
+.rs-toggle { display: flex; align-items: center; gap: .5rem; }
+.rs-service { border: 1px solid #687386; border-radius: 8px; padding: .55rem; }
+.rs-service.is-selected { border-color:#38a2c6; }
+.rs-service small { display:block; margin-top:.4rem; opacity:.8; }
+.rs-shell .td, .rs-shell .th { background: transparent; color: inherit; border-color: var(--rs-line); }
+.rs-shell .rs-feedback:empty { display: none; }
+@media (max-width: 560px) {
+	.rs-shell header { align-items: flex-start; }
+	.rs-add input { flex-basis: 100%; }
+	.rs-grid { grid-template-columns: 1fr; }
+}

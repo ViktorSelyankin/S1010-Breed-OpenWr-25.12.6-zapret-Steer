@@ -38,13 +38,13 @@ if [[ $target == s1010-breed ]]; then
 fi
 
 make -C "$scratch/ib" image PROFILE="$profile" \
-    PACKAGES='steer-core splify2 zapret luci-app-zapret luci-light px5g-mbedtls luci-i18n-base-ru ppp ppp-mod-pppoe' \
+    PACKAGES='steer-core splify2 zapret kmod-wireguard luci-light px5g-mbedtls luci-i18n-base-ru ppp ppp-mod-pppoe' \
     FILES="$scratch/files" DISABLED_SERVICES='steer zapret splify2-recheck splify2-events' \
     2>&1 | tee "$out/build.log"
 
 prefix="$scratch/ib/bin/targets/ramips/mt7620/openwrt-25.12.6-ramips-mt7620-$profile"
 test -s "$prefix-squashfs-sysupgrade.bin" || { echo "ImageBuilder produced no sysupgrade for $target" >&2; exit 1; }
-for pkg in steer-core splify2 zapret luci-app-zapret luci-base ppp-mod-pppoe; do
+for pkg in steer-core splify2 zapret kmod-wireguard luci-base ppp-mod-pppoe; do
     grep -q "^$pkg - " "$prefix.manifest"
 done
 cp "$prefix-squashfs-sysupgrade.bin" "$prefix.manifest" "$out/"

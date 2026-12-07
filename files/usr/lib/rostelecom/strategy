@@ -24,43 +24,155 @@ acquire() {
 
 probe() {
     count=0
-    for host in $sites; do
-        answer=$(curl --noproxy '*' -4 --head --location --max-redirs 2 \
+    signature=
+    for item in $sites; do
+        case "$item" in
+            video) url="$video"; family=-4 ;;
+            cdn) url=https://redirector.googlevideo.com/generate_204; family=-4 ;;
+            v6:*) url="https://${item#v6:}/"; family=-6 ;;
+            *) url="https://$item/"; family=-4 ;;
+        esac
+        answer=$(curl --noproxy '*' "$family" --range 0-4095 --max-filesize 32768 \
             --local-port 44900-44949 --connect-timeout 3 --max-time 5 \
-            -sS -o /dev/null -w '%{http_code}' "https://$host/" 2>/dev/null) || answer=000
-        case "$answer" in 2??|3??) count=$((count + 1));; esac
+            -sS -o /dev/null -w '%{http_code}:%{size_download}' "$url" 2>/dev/null) || {
+            # A large HTTP 2xx response may ignore Range. Only accept that for a page,
+            # and only if TLS and the HTTP status were received.
+            case "$item:$answer" in video:*|cdn:*|*:000:*) answer=000:0 ;; esac
+        }
+        passed=0
+        case "$item:$answer" in
+            video:206:0|video:200:0) ;;
+            video:206:*|video:200:*) passed=1 ;;
+            video:*) ;;
+            *:2??:*|*:3??:*) passed=1 ;;
+        esac
+        count=$((count + passed))
+        signature="$signature$passed"
     done
-    printf '%s\t%s\t%s\n' "$1" "$count" "$total" >> "$report"
+    printf '%s\t%s\t%s\t%s\n' "$1" "$count" "$total" "$signature" >> "$report"
+}
+
+stop_candidate() {
+    if [ -n "${pid:-}" ]; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        pid=
+    fi
+}
+
+restore_service() {
+    if [ "${restore:-0}" = 1 ]; then
+        "$service" start >/dev/null 2>&1 || true
+        restore=0
+    fi
 }
 
 cleanup() {
-    if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    stop_candidate
     nft delete table inet rostelecom_test 2>/dev/null || true
-    if [ "${restore:-0}" = 1 ]; then "$service" start >/dev/null 2>&1 || true; fi
+    restore_service
     rmdir "$lock" 2>/dev/null || true
 }
+
+candidate() {
+    args=$(strategy "$1")
+    "$nfq" --dry-run --qnum=271 $args >/dev/null 2>&1 || return 1
+    "$nfq" --qnum=271 $args >/dev/null 2>&1 &
+    pid=$!
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then probe "${2:-$1}"; fi
+    stop_candidate
+}
+
+best() {
+    awk -F '\t' '
+        function covers(a,b, i) {
+            for (i=1; i<=length(b); i++)
+                if (substr(b,i,1)=="1" && substr(a,i,1)!="1") return 0
+            return 1
+        }
+        $1=="current" { cur=$4; current_score=$2 }
+        $1=="baseline" { base=$4; base_score=$2 }
+        $1 ~ /^(manager|flowseal)-/ &&
+          $2>base_score && $2>current_score && $2>score && covers($4,base) && covers($4,cur) {
+            score=$2; name=$1; fingerprint=$4
+        }
+        END { if (name!="") print name "\t" score "\t" fingerprint }' "$report"
+}
+
+install_strategy() (
+    set -eu
+    name="$1"
+    required="$2"
+    args=$(strategy "$name") || exit 1
+    options="$args --hostlist=$hostlist --hostlist-exclude=$exclude"
+    "$nfq" --dry-run --qnum=271 $options >/dev/null 2>&1 || exit 1
+    backup=$(mktemp /tmp/rostelecom-zapret.XXXXXX) || exit 1
+    was_running=0
+    if [ -n "$(pidof nfqws || true)" ]; then was_running=1; fi
+    restore_config() {
+        if [ -s "$backup" ]; then
+            cp "$backup" /etc/config/zapret
+            /opt/zapret/sync_config.sh || true
+            if [ "$was_running" = 1 ]; then "$service" restart || true; else "$service" stop || true; fi
+        fi
+        rm -f "$backup"
+    }
+    trap restore_config EXIT
+    trap 'exit 1' INT TERM HUP
+    cp /etc/config/zapret "$backup" || exit 1
+    uci set zapret.config.NFQWS_OPT="$options" || exit 1
+    uci set zapret.config.NFQWS_ENABLE=1 || exit 1
+    uci set zapret.config.NFQWS_PORTS_TCP=443 || exit 1
+    uci commit zapret || exit 1
+    /opt/zapret/sync_config.sh || exit 1
+    "$service" restart || exit 1
+    probe live || exit 1
+    got=$(awk -F '\t' '$1=="live" {v=$4} END {print v}' "$report")
+    awk -v actual="$got" -v expected="$required" 'BEGIN {
+        for(i=1;i<=length(expected);i++) if(substr(expected,i,1)=="1" && substr(actual,i,1)!="1") exit 1
+    }' || exit 1
+    "$service" enable || exit 1
+    : > "$backup"
+)
 
 case "${1:-}" in
     start)
         acquire
         : > "$report"
-        "$0" worker </dev/null >/tmp/rostelecom-strategy.log 2>&1 &
+        "$0" worker "${2:-quick}" "${3:-compare}" "${4:-}" </dev/null >/tmp/rostelecom-strategy.log 2>&1 &
         ;;
     worker)
         trap cleanup EXIT
         trap 'exit 1' INT TERM HUP
-        sites=$(awk '/^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z0-9]+$/ { if (!seen[$0]++) { print; if (++n == 3) exit } }' "$hostlist")
+        mode="$2"
+        auto="$3"
+        video="$4"
+        limit=5
+        [ "$mode" != extended ] || limit=10
+        sites=$(awk -v limit="$limit" '
+          /^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z0-9]+$/ {
+              if ($0 ~ /(^|\.)(ytimg|youtu|youtube-nocookie|googlevideo)\.(com|be)$/) next
+              if (!seen[$0]++) { print; if (++n == limit) exit }
+          }' "$hostlist")
+        if grep -Eq '(^|\.)(youtube|googlevideo)\.com$' "$hostlist"; then
+            if [ -n "$video" ]; then sites="$sites video"; else sites="$sites cdn"; fi
+        fi
+        if [ "$mode" = extended ] && ip -6 route show default | grep -q '^default'; then
+            for site in $sites; do
+                case "$site" in video|cdn) ;; *) sites="$sites v6:$site"; break ;; esac
+            done
+        fi
         set -- $sites
         total=$#
         if [ "$total" = 0 ]; then printf 'empty\t0\t0\n' >> "$report"; exit 1; fi
-        printf 'targets\t%s\n' "$(printf '%s' "$sites" | tr '\n' ' ')" >> "$report"
+        printf 'targets\t%s\n' "$(printf '%s\n' "$@" | tr '\n' ' ')" >> "$report"
         if [ -n "$(pidof nfqws || true)" ]; then
             restore=1
             probe current
             "$service" stop
         fi
         probe baseline
-        # The reserved source-port range confines probes to router-originated connections.
         nft -f - <<'NFT'
 table inet rostelecom_test {
     chain origin {
@@ -73,50 +185,60 @@ table inet rostelecom_test {
     }
 }
 NFT
-        for name in manager-v1 manager-v2 manager-v3 manager-v4 manager-v5 manager-v6 manager-v7 manager-v8 manager-v9 manager-v10 flowseal-general flowseal-alt; do
-            args=$(strategy "$name")
-            "$nfq" --dry-run --qnum=271 $args >/dev/null 2>&1 || continue
-            "$nfq" --qnum=271 $args >/dev/null 2>&1 &
-            pid=$!
-            sleep 1
-            if kill -0 "$pid" 2>/dev/null; then probe "$name"; fi
-            kill "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            pid=
-        done
+        names='manager-v2 manager-v3 manager-v5 manager-v7 manager-v9 flowseal-general flowseal-alt'
+        [ "$mode" != extended ] || names='manager-v1 manager-v2 manager-v3 manager-v4 manager-v5 manager-v6 manager-v7 manager-v8 manager-v9 manager-v10 flowseal-general flowseal-alt'
+        for name in $names; do candidate "$name" || true; done
+        set -- $(best)
+        if [ "$#" = 3 ]; then
+            winner="$1"
+            required="$3"
+            candidate "$winner" repeat || true
+            repeated=$(awk -F '\t' '$1=="repeat" {v=$4} END {print v}' "$report")
+            if [ "$required" = "$repeated" ]; then
+                nft delete table inet rostelecom_test
+                restore_service
+                printf 'best\t%s\n' "$winner" >> "$report"
+                if [ "$auto" = auto ]; then
+                    if install_strategy "$winner" "$required"; then
+                        printf 'applied\t%s\n' "$winner" >> "$report"
+                    else
+                        printf 'rollback\t%s\n' "$winner" >> "$report"
+                    fi
+                fi
+            fi
+        fi
         printf 'done\t0\t0\n' >> "$report"
+        ;;
+    blockcheck)
+        acquire
+        printf '%s\n' "$2" > "$lock/blockcheck"
+        "$0" diagnose "$2" </dev/null >/tmp/rostelecom-blockcheck.log 2>&1 &
+        ;;
+    diagnose)
+        trap 'rm -f "$lock/blockcheck"; cleanup' EXIT
+        trap 'exit 1' INT TERM HUP
+        if [ -n "$(pidof nfqws || true)" ]; then restore=1; "$service" stop; fi
+        ipv=4
+        if ip -6 route show default | grep -q '^default'; then ipv=46; fi
+        BATCH=1 SCANLEVEL=standard PARALLEL=0 REPEATS=1 IPVS="$ipv" DOMAINS="$2" \
+            /bin/sh /opt/zapret/blockcheck.sh
         ;;
     apply)
         [ "$#" = 2 ]
-        args=$(strategy "$2")
-        awk -F '\t' -v name="$2" '($1=="baseline" || $1=="current") && $2>base { base=$2 } $1==name { score=$2 } $1=="done" { done=1 } END { exit !(score>base && done) }' "$report" ||
-            { echo 'Стратегия не улучшила результат завершённого теста.' >&2; exit 1; }
         acquire
-        backup=$(mktemp /tmp/rostelecom-zapret.XXXXXX)
-        restore_config() {
-            if [ -s "$backup" ]; then
-                cp "$backup" /etc/config/zapret
-                /opt/zapret/sync_config.sh || true
-                if [ "$was_running" = 1 ]; then "$service" restart || true; else "$service" stop || true; fi
-            fi
-            rm -f "$backup"
-            rmdir "$lock"
-        }
-        trap restore_config EXIT
+        trap cleanup EXIT
         trap 'exit 1' INT TERM HUP
-        was_running=0
-        if [ -n "$(pidof nfqws || true)" ]; then was_running=1; fi
-        cp /etc/config/zapret "$backup"
-        options="$args --hostlist=$hostlist --hostlist-exclude=$exclude"
-        "$nfq" --dry-run --qnum=271 $options
-        uci set zapret.config.NFQWS_OPT="$options"
-        uci set zapret.config.NFQWS_ENABLE=1
-        uci set zapret.config.NFQWS_PORTS_TCP=443
-        uci commit zapret
-        /opt/zapret/sync_config.sh
-        "$service" restart
-        "$service" enable
-        : > "$backup"
+        [ "$(awk -F '\t' '$1=="best" {print $2}' "$report")" = "$2" ] || exit 1
+        video=
+        sites=$(awk -F '\t' '$1=="targets" {print $2}' "$report")
+        case " $sites " in *" video "*) echo 'Повторите тест с включённым автоматическим применением.' >&2; exit 1 ;; esac
+        name="$2"
+        set -- $sites
+        total=$#
+        required=$(awk -F '\t' '$1=="repeat" {print $4}' "$report")
+        [ -n "$required" ] || exit 1
+        install_strategy "$name" "$required"
+        printf 'applied\t%s\n' "$name" >> "$report"
         ;;
     *) exit 2 ;;
 esac

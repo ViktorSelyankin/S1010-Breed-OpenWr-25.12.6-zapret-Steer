@@ -1,6 +1,6 @@
 #!/bin/sh
 case "$1:$2" in
-    call:save|call:strategy_start|call:strategy_apply)
+    call:save|call:connect|call:refresh_lists|call:refresh_saved|call:scheduled_strategy|call:schedule|call:blockcheck|call:strategy_start|call:strategy_apply)
         exec 9>/var/lock/rostelecom-policy
         flock -xn 9 || { printf '%s\n' '{"error":"Уже выполняется изменение настроек."}'; exit 0; }
         ;;

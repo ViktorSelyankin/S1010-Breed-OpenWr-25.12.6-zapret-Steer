@@ -1,2 +1,3 @@
 /etc/rostelecom/
 /opt/zapret/ipset/zapret-hosts-user.txt
+/opt/zapret/ipset/zapret-hosts-user-exclude.txt
