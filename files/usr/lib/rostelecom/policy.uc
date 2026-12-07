@@ -183,16 +183,19 @@ function save(s) {
 	if (!staging)
 		die('Не удалось создать каталог правил.');
 	let previous = fs.readfile(active), yaml = fs.readfile(old_yaml);
+	let target = previous != null ? active : old_yaml;
 	let old_hosts = fs.readfile(zapretlist);
 	let spec = {
 		version: 2, lan: { devices: ['br-lan'] }, lists: {}, rules: [],
 		outputs: { direct: { kind: 'direct' }, vpn: { kind: 'tunnel', protocol: 'vless',
 			subscription: '/etc/steer/sub.txt', active: 1, pick: 'order', on_fail: 'drop' } },
-		dns: { cache: 128, upstreams: {} }
+		dns: { cache: 128, bootstrap: ['1.1.1.1', '9.9.9.9'], upstreams: {} }
 	};
 	let applied = false;
 	let running = !cmd('/etc/init.d/steer running').code;
 	try {
+		if (previous != null && yaml != null)
+			die('Steer одновременно содержит spec.json и spec.yaml. Устраните конфликт перед сохранением.');
 		add_dns(spec, 'vpn_resolvers', vd, s.dns_through_vpn ? 'vpn' : null);
 		add_dns(spec, 'zapret_resolvers', zd, null);
 		add_list(spec, 'manual_direct', staging + '/direct', direct, 'domains_file', 'direct', null);
@@ -211,10 +214,8 @@ function save(s) {
 			save_file(home + '/before-panel.json', previous);
 		if (yaml && !fs.access(home + '/before-panel.yaml'))
 			save_file(home + '/before-panel.yaml', yaml);
+		save_file(target, sprintf('%J\n', spec));
 		applied = true;
-		if (yaml && !fs.unlink(old_yaml))
-			die('Не удалось заменить старую конфигурацию.');
-		save_file(active, sprintf('%J\n', spec));
 		save_file(zapretlist, join('\n', zapret) + '\n', 0644);
 		check(cmd('/etc/init.d/steer ' + (running ? 'reload' : 'start')), 'Steer не применил настройки.');
 		if (!cmd('/etc/init.d/zapret running').code)
@@ -231,8 +232,10 @@ function save(s) {
 	}
 	catch (e) {
 		if (applied) {
-			if (previous != null) save_file(active, previous); else fs.unlink(active);
-			if (yaml != null) save_file(old_yaml, yaml);
+			if ((previous ?? yaml) != null)
+				save_file(target, previous ?? yaml);
+			else
+				fs.unlink(target);
 			if (old_hosts != null) save_file(zapretlist, old_hosts, 0644); else fs.unlink(zapretlist);
 			cmd('/etc/init.d/steer ' + (running ? 'reload' : 'stop'));
 			if (!cmd('/etc/init.d/zapret running').code) cmd('/etc/init.d/zapret restart');
