@@ -1,0 +1,1 @@
+--filter-tcp=443 --dpi-desync=fake --dpi-desync-fooling=ts --dpi-desync-fake-tls=/opt/zapret/files/fake/4pda.bin --dpi-desync-fake-tls-mod=none

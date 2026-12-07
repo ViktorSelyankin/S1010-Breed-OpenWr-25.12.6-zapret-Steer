@@ -1,0 +1,122 @@
+#!/bin/sh
+set -eu
+set -f
+export LC_ALL=C
+
+lib=/usr/lib/rostelecom/strategies
+lock=/tmp/rostelecom-strategy.lock
+report=/tmp/rostelecom-strategy.tsv
+nfq=/opt/zapret/nfq/nfqws
+service=/etc/init.d/zapret
+hostlist=/opt/zapret/ipset/zapret-hosts-user.txt
+exclude=/opt/zapret/ipset/zapret-hosts-user-exclude.txt
+
+strategy() {
+    case "$1" in
+        manager-v[1-9]|manager-v10|flowseal-general|flowseal-alt) cat "$lib/$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+acquire() {
+    mkdir "$lock" || { echo 'Подбор уже выполняется.' >&2; exit 1; }
+}
+
+probe() {
+    count=0
+    for host in $sites; do
+        answer=$(curl --noproxy '*' -4 --head --location --max-redirs 2 \
+            --local-port 44900-44949 --connect-timeout 3 --max-time 5 \
+            -sS -o /dev/null -w '%{http_code}' "https://$host/" 2>/dev/null) || answer=000
+        case "$answer" in 2??|3??) count=$((count + 1));; esac
+    done
+    printf '%s\t%s\t%s\n' "$1" "$count" "$total" >> "$report"
+}
+
+cleanup() {
+    if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    nft delete table inet rostelecom_test 2>/dev/null || true
+    if [ "${restore:-0}" = 1 ]; then "$service" start >/dev/null 2>&1 || true; fi
+    rmdir "$lock" 2>/dev/null || true
+}
+
+case "${1:-}" in
+    start)
+        acquire
+        : > "$report"
+        "$0" worker </dev/null >/tmp/rostelecom-strategy.log 2>&1 &
+        ;;
+    worker)
+        trap cleanup EXIT
+        trap 'exit 1' INT TERM HUP
+        sites=$(awk '/^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z0-9]+$/ { if (!seen[$0]++) { print; if (++n == 3) exit } }' "$hostlist")
+        set -- $sites
+        total=$#
+        if [ "$total" = 0 ]; then printf 'empty\t0\t0\n' >> "$report"; exit 1; fi
+        printf 'targets\t%s\n' "$(printf '%s' "$sites" | tr '\n' ' ')" >> "$report"
+        if [ -n "$(pidof nfqws || true)" ]; then
+            restore=1
+            probe current
+            "$service" stop
+        fi
+        probe baseline
+        # The reserved source-port range confines probes to router-originated connections.
+        nft -f - <<'NFT'
+table inet rostelecom_test {
+    chain origin {
+        type filter hook output priority -140; policy accept;
+        tcp sport 44900-44949 tcp dport 443 ct mark set ct mark or 0x20000000
+    }
+    chain test {
+        type filter hook postrouting priority 102; policy accept;
+        ct mark & 0x20000000 != 0 meta mark & 0x40000000 == 0 tcp dport 443 queue num 271 bypass
+    }
+}
+NFT
+        for name in manager-v1 manager-v2 manager-v3 manager-v4 manager-v5 manager-v6 manager-v7 manager-v8 manager-v9 manager-v10 flowseal-general flowseal-alt; do
+            args=$(strategy "$name")
+            "$nfq" --dry-run --qnum=271 $args >/dev/null 2>&1 || continue
+            "$nfq" --qnum=271 $args >/dev/null 2>&1 &
+            pid=$!
+            sleep 1
+            if kill -0 "$pid" 2>/dev/null; then probe "$name"; fi
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            pid=
+        done
+        printf 'done\t0\t0\n' >> "$report"
+        ;;
+    apply)
+        [ "$#" = 2 ]
+        args=$(strategy "$2")
+        awk -F '\t' -v name="$2" '($1=="baseline" || $1=="current") && $2>base { base=$2 } $1==name { score=$2 } $1=="done" { done=1 } END { exit !(score>base && done) }' "$report" ||
+            { echo 'Стратегия не улучшила результат завершённого теста.' >&2; exit 1; }
+        acquire
+        backup=$(mktemp /tmp/rostelecom-zapret.XXXXXX)
+        restore_config() {
+            if [ -s "$backup" ]; then
+                cp "$backup" /etc/config/zapret
+                /opt/zapret/sync_config.sh || true
+                if [ "$was_running" = 1 ]; then "$service" restart || true; else "$service" stop || true; fi
+            fi
+            rm -f "$backup"
+            rmdir "$lock"
+        }
+        trap restore_config EXIT
+        trap 'exit 1' INT TERM HUP
+        was_running=0
+        if [ -n "$(pidof nfqws || true)" ]; then was_running=1; fi
+        cp /etc/config/zapret "$backup"
+        options="$args --hostlist=$hostlist --hostlist-exclude=$exclude"
+        "$nfq" --dry-run --qnum=271 $options
+        uci set zapret.config.NFQWS_OPT="$options"
+        uci set zapret.config.NFQWS_ENABLE=1
+        uci set zapret.config.NFQWS_PORTS_TCP=443
+        uci commit zapret
+        /opt/zapret/sync_config.sh
+        "$service" restart
+        "$service" enable
+        : > "$backup"
+        ;;
+    *) exit 2 ;;
+esac

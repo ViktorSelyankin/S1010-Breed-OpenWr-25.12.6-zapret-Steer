@@ -1,0 +1,7 @@
+{
+  "luci-app-rostelecom-routing": {
+    "description": "Управление выборочной маршрутизацией и DNS",
+    "read": { "ubus": { "rostelecom": [ "state", "strategy_status" ] } },
+    "write": { "ubus": { "rostelecom": [ "save", "test_dns", "import_list", "strategy_start", "strategy_apply" ] } }
+  }
+}
