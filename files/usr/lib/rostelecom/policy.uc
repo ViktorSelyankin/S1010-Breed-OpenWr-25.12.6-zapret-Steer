@@ -310,16 +310,36 @@ function add_list(spec, name, filename, content, field, out, dns) {
 
 function connection_probe(out) {
 	let command = '/usr/sbin/steer dns-probe --timeout 4000 --name example.com --out ' + out +
-	    ' https://dns.quad9.net/dns-query=9.9.9.9';
+	    ' https://dns.quad9.net/dns-query=9.9.9.9 https://cloudflare-dns.com/dns-query=1.1.1.1';
 	for (let attempt = 0; attempt < 3; attempt++) {
 		let r = cmd(command);
 		try {
-			if (!r.code && json(r.body)?.results?.[0]?.ok) return true;
+			if (!r.code) {
+				for (let row in json(r.body)?.results ?? [])
+					if (row.ok) return true;
+			}
 		}
 		catch (e) {}
-		sleep(1000);
+		if (attempt < 2) sleep(1000);
 	}
 	return false;
+}
+
+function warp_status() {
+	let r = cmd('/usr/sbin/steer ctl warp-status vpn');
+	if (r.code) return null;
+	try {
+		let status = json(r.body);
+		for (let slot in status?.members ?? []) {
+			if (slot.reason == 'register_outcome_unknown')
+				return 'Cloudflare не подтвердил регистрацию WARP. Повторный запуск использует сохранённое состояние.';
+			if (slot.reason == 'registration_failed')
+				return 'Не удалось связаться с API регистрации Cloudflare. Проверьте подключение к интернету.';
+		}
+		if (status?.phase == 'starting') return 'WARP регистрируется. Проверьте состояние через минуту.';
+	}
+	catch (e) {}
+	return null;
 }
 
 
@@ -363,6 +383,11 @@ function save(s, verify, refresh) {
 				optimization: false, ipv6: s.warp_ipv6 === false ? 'off' : 'nat', on_fail: 'drop' };
 			// Named DNS endpoint bound to the single TUN instead of the generated group member.
 			spec.outputs.vpn_dns = { kind: 'interface', device: warp_device, on_fail: 'drop' };
+			// A stored subscription is available to warpbox for API registration.
+			// Client traffic and the DoH group still use the MASQUE device.
+			if (has_sub)
+				spec.outputs.registration_vless = { kind: 'tunnel', protocol: 'vless',
+					subscription: '/etc/steer/sub.txt', active: 1, pick: 'order', on_fail: 'drop' };
 		}
 		else if (!has_sub)
 			spec.outputs.vpn = { kind: 'block' };
@@ -389,9 +414,10 @@ function save(s, verify, refresh) {
 		add_list(spec, 'zapret_dns', staging + '/zapret', zapret, 'domains_file', 'direct', 'zapret_resolvers');
 		add_list(spec, 'geoip_ru', staging + '/geoip', geo, 'prefixes_file', 'direct', null);
 		save_file(staging + '/spec.json', sprintf('%J\n', spec));
-		let plugin = connection == 'warp' ? 'warpbox' : 'vless';
-		if (spec.outputs.vpn.kind != 'block')
-			check(cmd('/usr/sbin/steer plugin install ' + plugin), 'Плагин подключения недоступен.');
+		if (connection == 'warp')
+			check(cmd('/usr/sbin/steer plugin ensure warpbox' + (has_sub ? ' vless' : '')), 'Плагин WARP недоступен.');
+		else if (has_sub)
+			check(cmd('/usr/sbin/steer plugin ensure vless'), 'Плагин VLESS недоступен.');
 		let plan = check(cmd('/usr/sbin/steer apply --dry-run --spec ' + quote(staging + '/spec.json')),
 		    'Движок отклонил правила.');
 		if (connection == 'warp' &&
@@ -451,8 +477,11 @@ function connect(s, link) {
 		return save(s, true);
 	}
 	link = trim(link);
-	if (length(link) > 4096 || !match(link, /^https:\/\/[^\s]+$/))
+	if (length(link) > 4096 || length(link) <= 8 || substr(link, 0, 8) != 'https://' ||
+	    match(link, /[[:space:][:cntrl:]]/))
 		die('Вставьте HTTPS-ссылку на VLESS-подписку.');
+	// sub-fetch belongs to the VLESS plugin and is absent on a clean image.
+	check(cmd('/usr/sbin/steer plugin ensure vless'), 'Не удалось установить плагин для импорта VLESS.');
 	let dir = fs.mkdtemp('/tmp/rostelecom-sub.XXXXXX');
 	if (!dir) die('Не удалось создать временный каталог.');
 	let subscription = '/etc/steer/sub.txt', config = '/etc/config/splify2';
@@ -464,10 +493,13 @@ function connect(s, link) {
 		let proc = fs.popen('/usr/libexec/rpcd/splify2 call sub_set > ' + quote(file) + ' 2>/dev/null', 'w');
 		if (!proc) die('Не удалось обратиться к менеджеру подписок.');
 		proc.write(sprintf('%J\n', { name: 'main', url: link }));
-		if (proc.close()) die('Импорт подписки не удался.');
-		let reply = json(fs.readfile(file) ?? 'null');
-		if (!reply || reply.error || !length(fs.readfile(subscription) ?? ''))
-			die('Импорт подписки не удался. Проверьте ссылку и подключение к интернету.');
+		let code = proc.close();
+		let reply = null;
+		try { reply = json(fs.readfile(file) ?? 'null'); } catch (e) {}
+		if (code || !reply || reply.error || !length(fs.readfile(subscription) ?? ''))
+			die('Загрузчик подписок не получил список узлов. Проверьте адрес подписки и доступ к нему через WAN.');
+		if (reply.usable != null && int(reply.usable) == 0)
+			die('В загруженной подписке нет поддерживаемых узлов VLESS.');
 		save(s, true);
 	}
 	catch (e) {
@@ -536,7 +568,9 @@ function dispatch(method, a) {
 	case 'link_status':
 		let link_settings = stored();
 		let running = !cmd('/etc/init.d/steer running').code;
-		return { running, ok: running && connection_probe(link_settings.connection == 'warp' ? 'vpn_dns' : 'vpn') };
+		let is_warp = link_settings.connection == 'warp';
+		let ok = running && connection_probe(is_warp ? 'vpn_dns' : 'vpn');
+		return { running, ok, reason: !ok && is_warp ? warp_status() : null };
 	case 'refresh_lists':
 		return save(a.settings, false, true);
 	case 'scheduled_strategy':

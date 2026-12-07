@@ -192,7 +192,7 @@ return view.extend({
 			try {
 				const result = await linkStatus();
 				say(vpnStatus, result.ok ? 'Подключён' :
-					(result.running ? 'Проверка не прошла' : 'Не настроен'), result.ok ? 'is-ok' : 'is-warn');
+					(result.reason || (result.running ? 'Проверка не прошла' : 'Не настроен')), result.ok ? 'is-ok' : 'is-warn');
 			} catch (error) { say(vpnStatus, error.message, 'is-warn'); }
 		}
 
