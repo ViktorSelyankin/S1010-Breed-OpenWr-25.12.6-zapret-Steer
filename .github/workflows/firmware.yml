@@ -3,10 +3,13 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    tags: ['v*-s1010-breed']
 permissions:
   contents: read
 jobs:
   s1010-breed:
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -18,3 +21,14 @@ jobs:
           name: s1010-breed-openwrt-25.12.6
           path: dist/s1010-breed/
           if-no-files-found: error
+      - name: Publish tagged image
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist/s1010-breed
+          sha256sum -c SHA256SUMS
+          gh release create "${GITHUB_REF_NAME}" ./*.bin ./*.manifest SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" --verify-tag --prerelease \
+            --title "S1010 Breed · OpenWrt 25.12.6 · zapret + Steer" \
+            --notes-file "${GITHUB_WORKSPACE}/RELEASE.md"
