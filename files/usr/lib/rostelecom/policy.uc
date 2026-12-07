@@ -311,17 +311,14 @@ function add_list(spec, name, filename, content, field, out, dns) {
 function connection_probe(out) {
 	let command = '/usr/sbin/steer dns-probe --timeout 4000 --name example.com --out ' + out +
 	    ' https://dns.quad9.net/dns-query=9.9.9.9 https://cloudflare-dns.com/dns-query=1.1.1.1';
-	for (let attempt = 0; attempt < 3; attempt++) {
-		let r = cmd(command);
-		try {
-			if (!r.code) {
-				for (let row in json(r.body)?.results ?? [])
-					if (row.ok) return true;
-			}
+	let reply = cmd(command);
+	try {
+		if (!reply.code) {
+			for (let row in json(reply.body)?.results ?? [])
+				if (row.ok) return true;
 		}
-		catch (e) {}
-		if (attempt < 2) sleep(1000);
 	}
+	catch (e) {}
 	return false;
 }
 
@@ -343,13 +340,64 @@ function warp_status() {
 }
 
 
-function save(s, verify, refresh) {
+function vless_nodes() {
+	if (!length(fs.readfile('/etc/steer/sub.txt') ?? '')) return [];
+	let reply = check(cmd('/usr/sbin/steer vless-nodes /etc/steer/sub.txt'), 'Не удалось прочитать список серверов.');
+	return json(reply)?.nodes ?? [];
+}
+
+function node_key(node) {
+	return sprintf('%J', [node.name ?? '', node.host ?? '', node.port ?? 0, node.type ?? '', node.security ?? '']);
+}
+
+function active_vless_node() {
+	let reply = cmd('/usr/sbin/steer ctl helper vpn');
+	if (reply.code) return null;
+	try {
+		for (let line in split(trim(reply.body), '\n')) {
+			let row = json(line);
+			if (row?.stdout) row = json(trim(row.stdout));
+			if (row?.helper == 'vless' && row.up && length(row.active))
+				return row.active[0];
+		}
+	}
+	catch (e) {}
+	return null;
+}
+
+function vpn_servers() {
+	let settings = stored();
+	let nodes = vless_nodes();
+	let selected = null, current = null, index = settings.connection == 'warp' ? null : active_vless_node();
+	for (let node in nodes) {
+		if (settings.vpn_node && node_key(node) == settings.vpn_node) selected = node.index;
+		if (index != null && node.index == index)
+			current = { index: node.index, name: node.name || ('Сервер ' + (node.index + 1)) };
+	}
+	return { selected, current, auto: !settings.vpn_node,
+		nodes: map(nodes, node => ({ index: node.index, name: node.name || ('Сервер ' + (node.index + 1)),
+			transport: node.type ?? '', country: node.cc ?? '' })) };
+}
+
+function save(s, refresh) {
 	if (fs.access('/tmp/rostelecom-strategy.lock'))
 		die('Дождитесь окончания подбора стратегии.');
 	let connection = s.connection == 'warp' ? 'warp' : 'subscription';
 	let has_sub = length(fs.readfile('/etc/steer/sub.txt') ?? '') > 0;
 	let chosen = resolve_services(s.services, refresh);
 	let dnsout = connection == 'warp' ? 'vpn_dns' : 'vpn';
+	let requested_node = exists(s, 'vpn_node') ? s.vpn_node : (stored().vpn_node ?? null);
+	let pinned = null;
+	if (requested_node && has_sub) {
+		let nodes = vless_nodes();
+		for (let node in nodes) {
+			if (node_key(node) != requested_node) continue;
+			let same = filter(nodes, other => other.name == node.name);
+			pinned = node.name && length(same) == 1 ? node.name : node.index;
+			break;
+		}
+		if (pinned == null) die('Выбранного сервера больше нет в подписке. Выберите другой или включите автоподбор.');
+	}
 	let vpn = lines(s.vpn, false, 5000);
 	let direct = lines(s.direct, false, 5000);
 	let zapret = uniq([...lines(s.zapret, false, 5000), ...chosen.zapret]);
@@ -391,6 +439,8 @@ function save(s, verify, refresh) {
 		}
 		else if (!has_sub)
 			spec.outputs.vpn = { kind: 'block' };
+		if (pinned != null && connection == 'subscription')
+			spec.outputs.vpn.nodes = [pinned];
 		add_dns(spec, 'vpn_resolvers', vd, (connection == 'warp' || (has_sub && s.dns_through_vpn)) ? dnsout : null);
 		add_dns(spec, 'zapret_resolvers', zd, null);
 		add_list(spec, 'manual_direct', staging + '/direct', direct, 'domains_file', 'direct', null);
@@ -435,8 +485,6 @@ function save(s, verify, refresh) {
 		let excluded = uniq([...preserved, ...direct, ...chosen.direct, ...vpn, ...chosen.vpn]);
 		save_file(zapretexclude, join('\n', excluded) + '\n', 0644);
 		check(cmd('/etc/init.d/steer ' + (running ? 'reload' : 'start')), 'Steer не применил настройки.');
-		if (verify && connection == 'subscription' && !connection_probe(dnsout))
-			die('Проверочный DNS-запрос через VPN не прошёл. Восстановлены предыдущие правила.');
 		if (!cmd('/etc/init.d/zapret running').code)
 			check(cmd('/etc/init.d/zapret restart'), 'Zapret не применил список.');
 		check(cmd('/etc/init.d/steer enable'), 'Не удалось включить Steer при запуске.');
@@ -444,7 +492,7 @@ function save(s, verify, refresh) {
 			vpn: s.vpn, direct: s.direct, zapret: s.zapret, vpn_dns: s.vpn_dns, zapret_dns: s.zapret_dns,
 			dns_through_vpn: !!s.dns_through_vpn, geoip: !!s.geoip,
 			vpn_cidrs: s.vpn_cidrs ?? '', direct_cidrs: s.direct_cidrs ?? '',
-			connection, warp_ipv6: s.warp_ipv6 !== false, services: s.services ?? {}
+			connection, vpn_node: requested_node, warp_ipv6: s.warp_ipv6 !== false, services: s.services ?? {}
 		}));
 		for (let dir in fs.glob(home + '/rules.*'))
 			if (dir != staging)
@@ -474,7 +522,7 @@ function connect(s, link) {
 	if (!length(trim(link ?? ''))) {
 		if (!length(fs.readfile('/etc/steer/sub.txt') ?? ''))
 			die('Добавьте HTTPS-ссылку на подписку.');
-		return save(s, true);
+		return save(s);
 	}
 	link = trim(link);
 	if (length(link) > 4096 || length(link) <= 8 || substr(link, 0, 8) != 'https://' ||
@@ -500,7 +548,8 @@ function connect(s, link) {
 			die('Загрузчик подписок не получил список узлов. Проверьте адрес подписки и доступ к нему через WAN.');
 		if (reply.usable != null && int(reply.usable) == 0)
 			die('В загруженной подписке нет поддерживаемых узлов VLESS.');
-		save(s, true);
+		s.vpn_node = null;
+		save(s);
 	}
 	catch (e) {
 		error = e.message;
@@ -513,6 +562,37 @@ function connect(s, link) {
 	fs.rmdir(dir);
 	if (error) die(error);
 	return { ok: true };
+}
+
+function select_vpn_server(mode, index) {
+	let settings = stored();
+	if (settings.connection == 'warp') die('Для выбора сервера включите режим VLESS-подписки.');
+	if (mode == 'auto') {
+		settings.vpn_node = null;
+		return save(settings);
+	}
+	let nodes = vless_nodes();
+	if (!length(nodes)) die('В подписке нет серверов.');
+	if (mode == 'next') {
+		let current = settings.vpn_node ? null : active_vless_node();
+		let position = -1;
+		for (let i, node in nodes) {
+			if (settings.vpn_node ? node_key(node) == settings.vpn_node : (current != null && node.index == current)) {
+				position = i;
+				break;
+			}
+		}
+		index = nodes[(position + 1) % length(nodes)].index;
+	}
+	else if (mode != 'pin' || type(index) != 'int')
+		die('Неверный номер сервера.');
+	for (let node in nodes) {
+		if (node.index != index) continue;
+		settings.vpn_node = node_key(node);
+		save(settings);
+		return { ok: true, name: node.name || ('Сервер ' + (node.index + 1)) };
+	}
+	die('Сервера с таким номером уже нет в подписке.');
 }
 
 function schedule(hour, lists) {
@@ -541,6 +621,8 @@ const methods = {
 	import_list: { name: '' },
 	catalog: { source: '', refresh: false },
 	connect: { settings: {}, link: '' },
+	vpn_servers: {},
+	vpn_select: { mode: '', index: 0 },
 	link_status: {},
 	refresh_lists: { settings: {} },
 	schedule: { hour: '', lists: false },
@@ -557,6 +639,7 @@ function dispatch(method, a) {
 	switch (method) {
 	case 'state':
 		let settings = stored();
+		delete settings.vpn_node;
 		settings.schedule = schedule_state();
 		settings.has_subscription = length(fs.readfile('/etc/steer/sub.txt') ?? '') > 0;
 		return settings;
@@ -565,19 +648,24 @@ function dispatch(method, a) {
 		return { services: manifest(a.source, a.refresh) };
 	case 'connect':
 		return connect(a.settings, a.link);
+	case 'vpn_servers':
+		return vpn_servers();
+	case 'vpn_select':
+		return select_vpn_server(a.mode, a.index);
 	case 'link_status':
 		let link_settings = stored();
 		let running = !cmd('/etc/init.d/steer running').code;
 		let is_warp = link_settings.connection == 'warp';
-		let ok = running && connection_probe(is_warp ? 'vpn_dns' : 'vpn');
-		return { running, ok, reason: !ok && is_warp ? warp_status() : null };
+		let reason = running && is_warp ? warp_status() : null;
+		let ok = running && !reason && connection_probe(is_warp ? 'vpn_dns' : 'vpn');
+		return { running, ok, reason };
 	case 'refresh_lists':
-		return save(a.settings, false, true);
+		return save(a.settings, true);
 	case 'scheduled_strategy':
 		check(cmd('/usr/lib/rostelecom/strategy start quick auto "" 9>&-'), 'Подбор уже выполняется.');
 		return { ok: true };
 	case 'refresh_saved':
-		return save(stored(), false, true);
+		return save(stored(), true);
 	case 'schedule':
 		return schedule(a.hour, a.lists);
 	case 'blockcheck':

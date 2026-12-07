@@ -12,10 +12,15 @@ function endpoint(method, params) {
 	});
 }
 
+// LuCI applies this request timeout to the RPCs for this page.
+L.env.rpctimeout = Math.max(L.env.rpctimeout ?? 20, 60);
+
 const state = endpoint('state');
 const save = endpoint('save', ['settings']);
 const connect = endpoint('connect', ['settings', 'link']);
 const linkStatus = endpoint('link_status');
+const vpnServers = endpoint('vpn_servers');
+const vpnSelect = endpoint('vpn_select', ['mode', 'index']);
 const catalog = endpoint('catalog', ['source', 'refresh']);
 const refreshLists = endpoint('refresh_lists', ['settings']);
 const testDNS = endpoint('test_dns', ['servers', 'tunnel']);
@@ -77,7 +82,7 @@ return view.extend({
 		const settings = Object.assign({connection:'subscription', services:{}}, data);
 		const schedule = settings.schedule || {};
 		delete settings.schedule;
-		const subscriptionPresent = !!settings.has_subscription;
+		let subscriptionPresent = !!settings.has_subscription;
 		delete settings.has_subscription;
 		const active = E('div', {class: 'rs-shell'});
 		const note = E('p', {class:'rs-feedback', 'aria-live':'polite'});
@@ -187,6 +192,57 @@ return view.extend({
 		}
 
 		const vpnStatus = E('span', {class:'rs-status'}, 'Нужна проверка');
+		const vpnNode = E('p', {class:'rs-count', 'aria-live':'polite'});
+		let switching = false;
+		let serverActions;
+
+		async function refreshNode() {
+			if (serverActions) serverActions.hidden = settings.connection === 'warp' || !subscriptionPresent;
+			if (settings.connection === 'warp' || !subscriptionPresent) {
+				vpnNode.textContent = '';
+				return;
+			}
+			const result = await vpnServers();
+			const chosen = result.nodes.find(node => node.index === result.selected);
+			vpnNode.textContent = result.current ? ('Текущий сервер: ' + result.current.name +
+				(result.auto ? ' · автоподбор' : ' · ручной выбор')) :
+				(chosen ? 'Выбран: ' + chosen.name + ' · туннель ещё не подтвердился' :
+					(result.auto ? 'Автоподбор · активный сервер ещё не подтверждён' : 'Выбранный сервер недоступен'));
+			return result;
+		}
+
+		async function switchNode(mode, index, close) {
+			if (switching || busy) throw new Error('Дождитесь окончания переключения.');
+			switching = true;
+			say(vpnStatus, mode === 'auto' ? 'Включаем автоподбор…' : 'Переключаем сервер…');
+			try {
+				const result = await vpnSelect(mode, index ?? 0);
+				if (close) ui.hideModal();
+				if (result.name) vpnNode.textContent = 'Подключаем: ' + result.name;
+				await connectionCheck();
+			} catch (error) {
+				say(vpnStatus, error.message, 'is-warn');
+				throw error;
+			} finally { switching = false; }
+		}
+
+		async function serverDialog() {
+			const result = await refreshNode();
+			if (!result?.nodes.length) throw new Error('В подписке нет доступного списка серверов.');
+			const options = E('select', {'aria-label':'Сервер VPN'},
+				result.nodes.map(node => E('option', {value:String(node.index)},
+					(node.index + 1) + '. ' + node.name + (node.transport ? ' · ' + node.transport : ''))));
+			options.value = String(result.selected ?? result.current?.index ?? result.nodes[0].index);
+			modal('Серверы VPN', [
+				E('p', {}, result.current ? 'Сейчас подключён: ' + result.current.name : 'Туннель пока не подтвердился.'),
+				options,
+				E('div', {class:'rs-row'}, [
+					button('Выбрать сервер', () => switchNode('pin', Number(options.value), true), true),
+					button('Включить автоподбор', () => switchNode('auto', 0, true))
+				])
+			]);
+		}
+
 		async function connectionCheck() {
 			say(vpnStatus, 'Проверяем…');
 			try {
@@ -194,6 +250,7 @@ return view.extend({
 				say(vpnStatus, result.ok ? 'Подключён' :
 					(result.reason || (result.running ? 'Проверка не прошла' : 'Не настроен')), result.ok ? 'is-ok' : 'is-warn');
 			} catch (error) { say(vpnStatus, error.message, 'is-warn'); }
+			await refreshNode().catch(() => {});
 		}
 
 		function openVPN() {
@@ -216,6 +273,7 @@ return view.extend({
 				type, link, tip,
 				button('Подключить и проверить', async () => {
 					await change({connection:type.value}, next => connect(next, url.value));
+					if (type.value === 'subscription') subscriptionPresent = true;
 					ui.hideModal();
 					await connectionCheck();
 				}, true)
@@ -324,6 +382,11 @@ return view.extend({
 		} else {
 			const domain = E('input', {type:'text', placeholder:'example.com', 'aria-label':'Домен'});
 			const route = select(routes);
+			serverActions = E('div', {class:'rs-row'}, [
+				button('Серверы', serverDialog),
+				button('Следующий сервер', () => switchNode('next'))
+			]);
+			serverActions.hidden = settings.connection === 'warp' || !subscriptionPresent;
 			const actions = {
 				vpn: [button('Подключение', openVPN, true), button('Проверить', connectionCheck)],
 				zapret: [button('Подобрать и применить', () => beginStrategy('quick', true), true)],
@@ -335,6 +398,7 @@ return view.extend({
 					E('h3', {}, title), key === 'vpn' ? vpnStatus : key === 'zapret' ? zapretStatus :
 						E('span', {class:'rs-status is-ok'}, 'DNS провайдера'), counters[key],
 					E('div', {class:'rs-row'}, actions[key]),
+					key === 'vpn' ? E('div', {}, [vpnNode, serverActions]) : null,
 					E('div', {class:'rs-row'}, [button('Вручную', () => editManual(key)), button('Из каталога', () => openCatalog(key))])
 				]);
 			});

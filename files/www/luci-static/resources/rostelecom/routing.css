@@ -41,3 +41,5 @@
 	.rs-add input { flex-basis: 100%; }
 	.rs-grid { grid-template-columns: 1fr; }
 }
+
+.rs-row[hidden] { display: none; }
